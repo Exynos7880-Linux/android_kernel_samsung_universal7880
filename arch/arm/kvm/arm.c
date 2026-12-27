@@ -846,7 +846,9 @@ static bool exynos_el2_reachable(void)
  * the secondary cores' EL2 state (including sp) from the state established
  * here.
  *
- * Returns 0 only if the handover is corroborated, negative errno otherwise.
+ * Returns 0 if vmm_init_kvm() returned 0, negative errno otherwise.  In the
+ * default force mode a nonzero monitor status is only logged, so 0 here does
+ * not prove that EL2 was taken.
  */
 static int cpu_init_hyp_mode(void *dummy)
 {
@@ -947,9 +949,11 @@ static int preinit_status = -EINVAL;
  * Exynos backdoor can be used: the EL2 state it establishes is then replicated
  * by the firmware to the secondaries.
  *
- * Never fatal to the boot.  On any failure preinit_status stays negative and
- * kvm_arch_init() later refuses to register KVM, so the kernel boots at EL1
- * without /dev/kvm.
+ * Failures that are detected here leave preinit_status negative, and
+ * kvm_arch_init() then refuses to register KVM, so the kernel boots at EL1
+ * without /dev/kvm.  This cannot catch everything: if the monitor never
+ * returns from the SMC the boot hangs, and in force mode a refused handover
+ * is only logged and can fault later on the first KVM HVC.
  */
 void preinit_hyp_mode(void)
 {

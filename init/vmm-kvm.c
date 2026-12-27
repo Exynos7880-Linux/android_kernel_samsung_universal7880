@@ -34,13 +34,6 @@ static unsigned long hyp_params[4];
  *                         a warning; this is not fail-soft and can fault
  *                         later on KVM HVC if the firmware refused the
  *                         handover.
- *
- * Enum values:
- *   OFF = never execute the SMC; KVM unavailable.
- *   TRY = strict comparison gate: non-zero monitor status fails the handover (-EIO).
- *   FORCE = 7870 reference execution semantics: the status is discarded with a
- *           warning; this is not fail-soft and can fault later on KVM HVC if
- *           the firmware refused the handover.
  */
 enum exynos_el2_mode {
 	EXYNOS_EL2_OFF,
@@ -68,11 +61,12 @@ early_param("kvm.exynos_el2", exynos_el2_setup);
 /*
  * Enter EL2 on the boot CPU and run the KVM init payload there.
  *
- * Returns 0 only if the secure monitor reports a successful handover.  A
- * non-zero return from the monitor means it has reset the HYP state to the
- * firmware default, after which the first hvc from the host traps into
- * whatever vector the firmware put back.  That must not be mistaken for
- * success: the caller disables KVM and the kernel keeps running at EL1.
+ * In try mode, returns 0 only if the secure monitor reports a successful
+ * handover; a nonzero status returns -EIO and the caller disables KVM.  A
+ * nonzero status means the monitor has reset the HYP state to the firmware
+ * default, after which the first hvc from the host traps into whatever vector
+ * the firmware put back.  In force mode (the default) the status is only
+ * logged and 0 is returned, matching the Exynos 7870 patch.
  */
 int vmm_init_kvm(phys_addr_t code, phys_addr_t boot_pgd_ptr, phys_addr_t pgd_ptr,
 		 unsigned long hyp_stack_ptr, unsigned long vector_ptr)

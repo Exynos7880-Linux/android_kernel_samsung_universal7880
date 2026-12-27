@@ -642,10 +642,11 @@ asmlinkage __visible void __init start_kernel(void)
 	 * the page allocator works and before any secondary core can be
 	 * running; the firmware then replicates the EL2 state to them.
 	 *
-	 * This call is never fatal: if EL2 cannot be taken, it records the
-	 * failure, kvm_arch_init() later refuses to register KVM, and the
-	 * kernel continues to boot at EL1 without /dev/kvm.  Set
-	 * kvm.exynos_el2=off to skip the SMC entirely.
+	 * A failure that preinit_hyp_mode() detects is recorded, and
+	 * kvm_arch_init() later refuses to register KVM, so the kernel
+	 * continues at EL1 without /dev/kvm.  An SMC that never returns
+	 * hangs the boot, so set kvm.exynos_el2=off to skip the SMC
+	 * entirely.
 	 */
 	{
 		extern void preinit_hyp_mode(void);
