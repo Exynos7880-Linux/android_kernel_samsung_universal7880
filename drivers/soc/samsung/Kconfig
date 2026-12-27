@@ -49,6 +49,14 @@ config SCHED_AVG_NR_RUNNING
 	help
 	  Enable to use average nr_running in scheduler
 
+config EXYNOS_CPU_HOTPLUG
+	bool "Enable Exynos CPU hotplug driver"
+	default y
+	---help---
+	  Samsung's CPU hotplug driver, which pins/hotplugs the second
+	  cluster. Known to prevent all 8 cores from coming up under KVM;
+	  disable it when running KVM.
+
 config EXYNOS_HOTPLUG_GOVERNOR
 	bool "Enable Exynos dynamic hotplug governor"
 	select SCHED_AVG_NR_RUNNING
