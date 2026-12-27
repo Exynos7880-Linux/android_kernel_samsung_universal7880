@@ -44,6 +44,8 @@ static int handle_hvc(struct kvm_vcpu *vcpu, struct kvm_run *run)
 static int handle_smc(struct kvm_vcpu *vcpu, struct kvm_run *run)
 {
 	*vcpu_reg(vcpu, 0) = ~0UL;
+	/* Unlike HVC, an SMC trap's preferred return address is the SMC itself. */
+	kvm_skip_instr(vcpu, kvm_vcpu_trap_il_is32bit(vcpu));
 	return 1;
 }
 

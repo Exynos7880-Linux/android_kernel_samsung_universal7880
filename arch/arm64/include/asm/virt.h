@@ -37,9 +37,23 @@ extern u32 __boot_cpu_mode[2];
 void __hyp_set_vectors(phys_addr_t phys_vector_base);
 phys_addr_t __hyp_get_vectors(void);
 
+#ifdef CONFIG_KVM
+/* Set once the Exynos secure monitor has handed EL2 over on the boot CPU. */
+extern bool __hyp_el2_entered;
+#endif
+
 /* Reports the availability of HYP mode */
 static inline bool is_hyp_mode_available(void)
 {
+#ifdef CONFIG_KVM
+	/*
+	 * Set by the Exynos EL2 bootstrap once the secure monitor has handed
+	 * EL2 over and our vector table is installed.  SBOOT starts us at EL1,
+	 * so the architectural check below is not the whole story here.
+	 */
+	if (__hyp_el2_entered)
+		return true;
+#endif
 	return (__boot_cpu_mode[0] == BOOT_CPU_MODE_EL2 &&
 		__boot_cpu_mode[1] == BOOT_CPU_MODE_EL2);
 }
