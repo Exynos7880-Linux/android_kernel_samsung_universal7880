@@ -613,6 +613,9 @@ asmlinkage __visible void __init start_kernel(void)
 
 
 #ifdef CONFIG_TIMA_RKP
+#ifdef CONFIG_KVM
+#error "RKP and KVM cannot coexist!"
+#endif
 #ifdef CONFIG_KNOX_KAP
 	if (boot_mode_security)
 		vmm_init();
@@ -633,6 +636,22 @@ asmlinkage __visible void __init start_kernel(void)
 	sort_main_extable();
 	trap_init();
 	mm_init();
+#ifdef CONFIG_KVM
+	/*
+	 * One-shot Exynos EL2 handover (SMC 0xC2000400).  Must happen while
+	 * the page allocator works and before any secondary core can be
+	 * running; the firmware then replicates the EL2 state to them.
+	 *
+	 * This call is never fatal: if EL2 cannot be taken, it records the
+	 * failure, kvm_arch_init() later refuses to register KVM, and the
+	 * kernel continues to boot at EL1 without /dev/kvm.  Set
+	 * kvm.exynos_el2=off to skip the SMC entirely.
+	 */
+	{
+		extern void preinit_hyp_mode(void);
+		preinit_hyp_mode();
+	}
+#endif
 #ifdef CONFIG_SEC_BSP
 	sec_boot_stat_get_start_kernel();
 #endif

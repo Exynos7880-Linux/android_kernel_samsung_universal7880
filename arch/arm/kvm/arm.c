@@ -49,9 +49,14 @@
 __asm__(".arch_extension	virt");
 #endif
 
-static DEFINE_PER_CPU(unsigned long, kvm_arm_hyp_stack_page);
+static DEFINE_PER_CPU(unsigned long, kvm_arm_hyp_stack_page) __maybe_unused;
 static kvm_cpu_context_t __percpu *kvm_host_cpu_state;
-static unsigned long hyp_default_vectors;
+
+/*
+ * True once the Exynos secure monitor has handed EL2 over on the boot CPU and
+ * our own EL2 vector table is installed.  Read by is_hyp_mode_available().
+ */
+bool __hyp_el2_entered;
 
 /* Per-CPU variable containing the currently running vcpu. */
 static DEFINE_PER_CPU(struct kvm_vcpu *, kvm_arm_running_vcpu);
@@ -806,24 +811,80 @@ long kvm_arch_vm_ioctl(struct file *filp,
 	}
 }
 
-static void cpu_init_hyp_mode(void *dummy)
+static unsigned long hyp_stack_base;
+int vmm_init_kvm(phys_addr_t code, phys_addr_t boot_pgd_ptr, phys_addr_t pgd_ptr, unsigned long hyp_stack_ptr, unsigned long vector_ptr);
+
+/*
+ * kern_hyp_va() equivalent, for checking VBAR_EL2 from C.
+ * HYP_PAGE_OFFSET_MASK == (1 << VA_BITS) - 1, see asm/kvm_mmu.h.
+ */
+#define HYP_VA(x)	((unsigned long)(x) & HYP_PAGE_OFFSET_MASK)
+
+/*
+ * True only when the CPU advertises both EL3 (so that SMC is a defined
+ * instruction that actually reaches a monitor) and EL2 (so that there is a
+ * hypervisor level to hand over to).  Without EL3 the SMC would be UNDEFINED
+ * at EL1 and would fault long before a console exists.
+ */
+static bool exynos_el2_reachable(void)
+{
+#ifdef CONFIG_ARM64
+	u64 pfr0;
+
+	asm volatile("mrs %0, id_aa64pfr0_el1" : "=r" (pfr0));
+
+	return ((pfr0 >> 8) & 0xf) != 0 &&	/* EL2 implemented */
+	       ((pfr0 >> 12) & 0xf) != 0;	/* EL3 implemented */
+#else
+	return false;
+#endif
+}
+
+/*
+ * Perform the EL2 handover once.  Must only ever run on the boot CPU: the
+ * 0xC2000400 SMC is honoured on the boot CPU only, and the firmware derives
+ * the secondary cores' EL2 state (including sp) from the state established
+ * here.
+ *
+ * Returns 0 only if the handover is corroborated, negative errno otherwise.
+ */
+static int cpu_init_hyp_mode(void *dummy)
 {
 	phys_addr_t boot_pgd_ptr;
 	phys_addr_t pgd_ptr;
 	unsigned long hyp_stack_ptr;
 	unsigned long stack_page;
 	unsigned long vector_ptr;
+	int err;
 
 	/* Switch from the HYP stub to our own HYP init vector */
-	__hyp_set_vectors(kvm_get_idmap_vector());
+	//__hyp_set_vectors(kvm_get_idmap_vector());
 
 	boot_pgd_ptr = kvm_mmu_get_boot_httbr();
 	pgd_ptr = kvm_mmu_get_httbr();
-	stack_page = __this_cpu_read(kvm_arm_hyp_stack_page);
+
+	/*
+	 * The monitor replicates EL2 state to the secondaries as
+	 * sp = bootcore.sp + VMM_STACK_OFFSET * core_index, so this is the
+	 * boot core's stack only; it must not be biased by cpu id here.
+	 */
+	stack_page = hyp_stack_base;
 	hyp_stack_ptr = stack_page + PAGE_SIZE;
 	vector_ptr = (unsigned long)__kvm_hyp_vector;
 
-	__cpu_init_hyp_mode(boot_pgd_ptr, pgd_ptr, hyp_stack_ptr, vector_ptr);
+	err = vmm_init_kvm(kvm_get_idmap_vector(), boot_pgd_ptr, pgd_ptr,
+			   hyp_stack_ptr, vector_ptr);
+	if (err)
+		return err;
+
+	/*
+	 * Reference parity: there is deliberately no __hyp_get_vectors()
+	 * post-handoff validation here.  The 7870 reference does not issue
+	 * that HVC, and doing so before console_init() would execute into an
+	 * unprepared handler if the handover failed.  HVC calls remain in the
+	 * ordinary late KVM path only; this is not proof of EL2 ownership.
+	 */
+	return 0;
 }
 
 static int hyp_init_cpu_notify(struct notifier_block *self,
@@ -832,8 +893,14 @@ static int hyp_init_cpu_notify(struct notifier_block *self,
 	switch (action) {
 	case CPU_STARTING:
 	case CPU_STARTING_FROZEN:
-		if (__hyp_get_vectors() == hyp_default_vectors)
-			cpu_init_hyp_mode(NULL);
+		/*
+		 * Deliberately nothing to do.  The Exynos monitor copies the
+		 * EL2 state established by cpu_init_hyp_mode() to each
+		 * secondary core as it is brought up (including its own hyp
+		 * stack), and the 0xC2000400 SMC is only accepted on the boot
+		 * CPU.  Re-running the init here would call the SMC from a
+		 * secondary core, which is not supported.
+		 */
 		break;
 	}
 
@@ -849,12 +916,12 @@ static int hyp_init_cpu_pm_notifier(struct notifier_block *self,
 				    unsigned long cmd,
 				    void *v)
 {
-	if (cmd == CPU_PM_EXIT &&
-	    __hyp_get_vectors() == hyp_default_vectors) {
-		cpu_init_hyp_mode(NULL);
-		return NOTIFY_OK;
-	}
-
+	/*
+	 * No re-initialisation on CPU_PM_EXIT either.  Re-entering EL2 needs
+	 * the 0xC2000400 SMC, which is boot-CPU-only, and the firmware owns
+	 * (saves and randomly restores) VBAR_EL2, so the vector base cannot be
+	 * re-established from here in any case.
+	 */
 	return NOTIFY_DONE;
 }
 
@@ -872,13 +939,27 @@ static inline void hyp_cpu_pm_init(void)
 }
 #endif
 
-/**
- * Inits Hyp-mode on all online CPUs
+static int preinit_status = -EINVAL;
+
+/*
+ * Take EL2 on the boot CPU, early, while the page allocator works and before
+ * any secondary core can be running.  This is the only point at which the
+ * Exynos backdoor can be used: the EL2 state it establishes is then replicated
+ * by the firmware to the secondaries.
+ *
+ * Never fatal to the boot.  On any failure preinit_status stays negative and
+ * kvm_arch_init() later refuses to register KVM, so the kernel boots at EL1
+ * without /dev/kvm.
  */
-static int init_hyp_mode(void)
+void preinit_hyp_mode(void)
 {
-	int cpu;
-	int err = 0;
+	int err;
+
+	if (!exynos_el2_reachable()) {
+		pr_err("kvm: no EL2/EL3 on this CPU, not issuing 0xC2000400\n");
+		preinit_status = -ENODEV;
+		return;
+	}
 
 	/*
 	 * Allocate Hyp PGD and setup Hyp identity mapping
@@ -888,14 +969,74 @@ static int init_hyp_mode(void)
 		goto out_err;
 
 	/*
-	 * It is probably enough to obtain the default on one
-	 * CPU. It's unlikely to be different on the others.
-	 */
-	hyp_default_vectors = __hyp_get_vectors();
-
-	/*
 	 * Allocate stack pages for Hypervisor-mode
 	 */
+	hyp_stack_base = __get_free_pages(GFP_KERNEL, 3);
+	if (!hyp_stack_base) {
+		err = -ENOMEM;
+		goto out_err;
+	}
+
+	/*
+	 * Map the Hyp-code called directly from the host
+	 */
+	err = create_hyp_mappings(__kvm_hyp_code_start, __kvm_hyp_code_end);
+	if (err) {
+		kvm_err("Cannot map world-switch code\n");
+		goto out_free_stack;
+	}
+
+	/*
+	 * Map the Hyp stack
+	 */
+	err = create_hyp_mappings((void*)hyp_stack_base, (void*)(hyp_stack_base+8*PAGE_SIZE));
+	if (err) {
+		kvm_err("Cannot map Hyp stack\n");
+		goto out_free_stack;
+	}
+
+	err = cpu_init_hyp_mode(NULL);
+	if (err) {
+		kvm_err("Exynos EL2 handover failed: %d\n", err);
+		goto out_free_stack;
+	}
+
+	__hyp_el2_entered = true;
+	preinit_status = 0;
+	kvm_info("Hyp mode pre-initialized successfully\n");
+	return;
+out_free_stack:
+	free_pages(hyp_stack_base, 3);
+	hyp_stack_base = 0;
+	free_hyp_pgds();
+out_err:
+	preinit_status = err;
+	return;
+}
+
+/**
+ * Inits Hyp-mode on all online CPUs
+ */
+static int init_hyp_mode(void)
+{
+	int cpu;
+	int err = 0;
+
+	if (preinit_status != 0) {
+		kvm_err("Hyp mode preinit failed, see above");
+		err = preinit_status;
+		goto out_err;
+	}
+
+	/*
+	 * Per-CPU hyp stacks are not allocated here.  The monitor derives each
+	 * secondary core's EL2 stack from the boot core's sp, so the single
+	 * 8-page block taken in preinit_hyp_mode() is the whole allocation.
+	 */
+#if 0
+		err = -ENOMEM;
+		goto out_free_stack_base;
+	}
 	for_each_possible_cpu(cpu) {
 		unsigned long stack_page;
 
@@ -906,15 +1047,6 @@ static int init_hyp_mode(void)
 		}
 
 		per_cpu(kvm_arm_hyp_stack_page, cpu) = stack_page;
-	}
-
-	/*
-	 * Map the Hyp-code called directly from the host
-	 */
-	err = create_hyp_mappings(__kvm_hyp_code_start, __kvm_hyp_code_end);
-	if (err) {
-		kvm_err("Cannot map world-switch code\n");
-		goto out_free_mappings;
 	}
 
 	/*
@@ -929,6 +1061,7 @@ static int init_hyp_mode(void)
 			goto out_free_mappings;
 		}
 	}
+#endif
 
 	/*
 	 * Map the host CPU structures
@@ -953,9 +1086,12 @@ static int init_hyp_mode(void)
 	}
 
 	/*
-	 * Execute the init code on each CPU.
+	 * The EL2 state was established once, on the boot CPU, by
+	 * preinit_hyp_mode().  It is deliberately not re-run here: the
+	 * 0xC2000400 SMC is boot-CPU-only, and the firmware has already
+	 * copied the resulting state (including the per-core hyp stacks) to
+	 * any secondary CPU that is online by now.
 	 */
-	on_each_cpu(cpu_init_hyp_mode, NULL, 1);
 
 	/*
 	 * Init HYP view of VGIC
@@ -988,9 +1124,11 @@ out_free_context:
 	free_percpu(kvm_host_cpu_state);
 out_free_mappings:
 	free_hyp_pgds();
-out_free_stack_pages:
-	for_each_possible_cpu(cpu)
-		free_page(per_cpu(kvm_arm_hyp_stack_page, cpu));
+	/*
+	 * The boot core's hyp stack is intentionally left allocated: getting
+	 * here means EL2 was already entered, and those pages hold the live
+	 * EL2 stack pointer.
+	 */
 out_err:
 	kvm_err("error initializing Hyp mode: %d\n", err);
 	return err;
